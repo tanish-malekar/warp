@@ -10,6 +10,7 @@ import numpy as np
 
 import warp as wp
 from warp.tests.unittest_utils import *
+from warp.tests.unittest_utils import _limited_native_pool, _require_limited_native_pool
 
 # fmt: off
 
@@ -899,6 +900,40 @@ class TestMesh(unittest.TestCase):
         self.assertNotEqual(mesh.id, 0)
 
 
+def test_mesh_allocation_failure(test, device):
+    """CUDA mesh construction and refit raise on allocation failure and leave the context usable."""
+    _require_limited_native_pool(test, device)
+    if run_test_in_subprocess(test, timeout=120):
+        return
+
+    pool_size = 32 << 20
+    with wp.ScopedDevice(device), wp.ScopedMempool(device, enable=True):
+        points = wp.array(POINT_POSITIONS, dtype=wp.vec3)
+        indices = wp.array(RIGHT_HANDED_FACE_VERTEX_INDICES, dtype=wp.int32)
+        # The bounds of this many triangles fit in the pool, but their winding number data does not.
+        many_indices = wp.zeros(3 * 200_000, dtype=wp.int32)
+        mesh = wp.Mesh(points=points, indices=indices)
+
+        with _limited_native_pool(test, device, pool_size), suppress_native_error_output():
+            filler = wp.empty(pool_size, dtype=wp.uint8)
+            with test.assertRaisesRegex(RuntimeError, "Failed to create mesh: .*out of memory"):
+                wp.Mesh(points=points, indices=indices)
+            with test.assertRaisesRegex(RuntimeError, "Failed to refit mesh: .*out of memory"):
+                mesh.refit()
+            del filler
+
+            with test.assertRaisesRegex(RuntimeError, "Failed to create mesh: .*out of memory"):
+                wp.Mesh(points=points, indices=many_indices, support_winding_number=True)
+            # This fits only if the failed construction released its partial allocations.
+            filler = wp.empty(pool_size, dtype=wp.uint8)
+            del filler
+
+        # Raises if a kernel faulted on a buffer that failed to allocate.
+        wp.synchronize_device(device)
+        mesh.refit()
+        test.assertNotEqual(wp.Mesh(points=points, indices=indices).id, 0)
+
+
 add_function_test(TestMesh, "test_mesh_read_properties", test_mesh_read_properties, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_point", test_mesh_query_point, devices=devices)
 add_function_test(TestMesh, "test_mesh_query_ray", test_mesh_query_ray, devices=devices)
@@ -947,6 +982,9 @@ add_function_test(
     "test_mesh_cpu_construction_during_cuda_capture",
     test_mesh_cpu_construction_during_cuda_capture,
     devices=cuda_devices_with_mempool,
+)
+add_function_test(
+    TestMesh, "test_mesh_allocation_failure", test_mesh_allocation_failure, devices=get_selected_cuda_test_devices()
 )
 add_function_test(TestMesh, "test_mesh_exceptions", test_mesh_exceptions, devices=get_selected_cuda_test_devices())
 

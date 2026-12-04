@@ -844,7 +844,8 @@ void* wp_alloc_device_default(void* context, size_t s, const char* tag)
     ContextGuard guard(context);
 
     void* ptr = NULL;
-    check_cuda(cudaMalloc(&ptr, s));
+    if (!check_cuda(cudaMalloc(&ptr, s)))
+        cudaGetLastError();  // Don't leak the reported error into subsequent CUB calls.
 
     if (g_alloc_tracker.enabled && ptr)
         g_alloc_tracker.record_alloc(ptr, s, ALLOC_KIND_DEVICE, wp_cuda_context_get_device_ordinal(context), tag);
@@ -937,7 +938,8 @@ void* wp_alloc_device_async(void* context, size_t s, void* stream_, const char* 
         return ptr;
     }
 
-    check_cuda(cudaMallocAsync(&ptr, s, stream));
+    if (!check_cuda(cudaMallocAsync(&ptr, s, stream)))
+        cudaGetLastError();  // Don't leak the reported error into subsequent CUB calls.
 
     if (ptr) {
         // if the stream is capturing, the allocation requires special handling

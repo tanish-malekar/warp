@@ -287,7 +287,16 @@ uint64_t wp_mesh_create_device(
     }
 
     wp::Mesh* mesh_device = (wp::Mesh*)wp_alloc_device(WP_CURRENT_CONTEXT, sizeof(wp::Mesh), "(native:mesh)");
-    wp_memcpy_h2d(WP_CURRENT_CONTEXT, mesh_device, &mesh, sizeof(wp::Mesh));
+
+    // Kernels write through these pointers, so every allocation must succeed before the first launch.
+    // wp_alloc_device() and wp_memcpy_h2d() record the CUDA error.
+    const bool needs_solid_angle_props = support_winding_number && !use_cubql;
+    const bool missing_arrays
+        = num_tris > 0 && (!mesh.lowers || !mesh.uppers || (needs_solid_angle_props && !mesh.solid_angle_props));
+    if (missing_arrays || !mesh_device || !wp_memcpy_h2d(WP_CURRENT_CONTEXT, mesh_device, &mesh, sizeof(wp::Mesh))) {
+        wp_mesh_free_device_allocations(mesh, mesh_device);
+        return 0;
+    }
 
     // save descriptor
     uint64_t mesh_id = (uint64_t)mesh_device;
@@ -301,7 +310,10 @@ uint64_t wp_mesh_create_device(
         WP_CURRENT_CONTEXT, wp::compute_mesh_edge_lengths, mesh.num_tris,
         (mesh.num_tris, mesh.points, mesh.indices, length_tmp_ptr)
     );
-    scan_device(length_tmp_ptr, length_tmp_ptr, mesh.num_tris, true);
+    if (!scan_device(length_tmp_ptr, length_tmp_ptr, mesh.num_tris, true)) {
+        wp_mesh_free_device_allocations(mesh, mesh_device);
+        return 0;
+    }
     wp_launch_device(
         WP_CURRENT_CONTEXT, wp::compute_average_mesh_edge_length, 1, (mesh.num_tris, length_tmp_ptr, mesh_device)
     );
@@ -345,8 +357,10 @@ uint64_t wp_mesh_create_device(
 
     mesh_add_descriptor(mesh_id, mesh);
 
-    if (support_winding_number && !use_cubql)
-        wp_mesh_refit_device(mesh_id);
+    if (support_winding_number && !use_cubql && !wp_mesh_refit_device(mesh_id)) {
+        wp_mesh_destroy_device(mesh_id);
+        return 0;
+    }
 
     return mesh_id;
 }
@@ -390,11 +404,14 @@ int wp_mesh_refit_device(uint64_t id)
             (m.num_tris, m.points, m.indices, length_tmp_ptr)
         );
 
-        scan_device(length_tmp_ptr, length_tmp_ptr, m.num_tris, true);
-
-        wp_launch_device(
-            WP_CURRENT_CONTEXT, wp::compute_average_mesh_edge_length, 1, (m.num_tris, length_tmp_ptr, (wp::Mesh*)id)
-        );
+        // The scan allocates temporary storage. If it fails, keep the previous average edge length, but still
+        // restore the bounds that the edge lengths overwrote and refit the BVH before reporting the failure.
+        const bool scanned = scan_device(length_tmp_ptr, length_tmp_ptr, m.num_tris, true);
+        if (scanned) {
+            wp_launch_device(
+                WP_CURRENT_CONTEXT, wp::compute_average_mesh_edge_length, 1, (m.num_tris, length_tmp_ptr, (wp::Mesh*)id)
+            );
+        }
         wp_launch_device(
             WP_CURRENT_CONTEXT, wp::compute_triangle_bounds, m.num_tris,
             (m.num_tris, m.points, m.indices, m.lowers, m.uppers)
@@ -406,7 +423,7 @@ int wp_mesh_refit_device(uint64_t id)
         } else {
             wp::bvh_refit_device(m.bvh);
         }
-        return 1;
+        return scanned ? 1 : 0;
     }
 
     wp::set_error_string("Warp error: invalid mesh id");
